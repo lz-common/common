@@ -1,0 +1,150 @@
+# Reusable Terraform plan/apply/destroy workflow for on-demand workload repositories.
+# Isolates tfstate per repository + environment inside each cloud's state storage (S3 bucket, GCS bucket, or Azure Blob container).
+name: Terraform On-Demand Resources
+
+on:
+  workflow_call:
+    inputs:
+      cloud:
+        required: true
+        type: string
+        description: "Target cloud provider: aws, gcp, or azure"
+      action:
+        required: false
+        type: string
+        default: "plan"
+        description: "Execution mode: plan, apply, or destroy"
+      environment:
+        required: false
+        type: string
+        default: "dev"
+        description: "Workload environment name used for state key isolation"
+      working_directory:
+        required: false
+        type: string
+        default: "."
+      var_file:
+        required: false
+        type: string
+        default: ""
+      common_repo:
+        required: false
+        type: string
+        default: "lz-common/common"
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+jobs:
+  terraform:
+    name: Terraform ${{ inputs.action }} (${{ inputs.cloud }}/${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+
+    steps:
+      - name: Checkout Workload Repo
+        uses: actions/checkout@v4
+
+      - name: Checkout Common Policies
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.common_repo }}
+          path: _common
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+
+      - name: Authenticate AWS via OIDC
+        if: inputs.cloud == 'aws'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Authenticate GCP via Workload Identity
+        if: inputs.cloud == 'gcp'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate Azure via OIDC
+        if: inputs.cloud == 'azure'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # --- Isolated Remote State Initialization per Cloud Provider ---
+      - name: Init AWS S3 State Backend
+        if: inputs.cloud == 'aws'
+        run: |
+          terraform fmt -check -recursive
+          terraform init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=workloads/${{ github.repository }}/${{ inputs.environment }}/terraform.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION || 'us-east-1' }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+          terraform validate
+
+      - name: Init GCP GCS State Backend
+        if: inputs.cloud == 'gcp'
+        run: |
+          terraform fmt -check -recursive
+          terraform init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="prefix=workloads/${{ github.repository }}/${{ inputs.environment }}"
+          terraform validate
+
+      - name: Init Azure Blob State Backend
+        if: inputs.cloud == 'azure'
+        run: |
+          terraform fmt -check -recursive
+          terraform init \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RG }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=${{ vars.TF_STATE_CONTAINER || 'tfstate' }}" \
+            -backend-config="key=workloads/${{ github.repository }}/${{ inputs.environment }}/terraform.tfstate" \
+            -backend-config="use_oidc=true"
+          terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          VAR_FLAG=""
+          if [ -n "${{ inputs.var_file }}" ]; then
+            VAR_FLAG="-var-file=${{ inputs.var_file }}"
+          fi
+          DESTROY_FLAG=""
+          if [ "${{ inputs.action }}" = "destroy" ]; then
+            DESTROY_FLAG="-destroy"
+          fi
+          terraform plan -no-color $DESTROY_FLAG $VAR_FLAG -out=tfplan
+          terraform show -json tfplan > tfplan.json
+
+          {
+            echo "## Terraform Plan (${{ inputs.cloud }} / ${{ inputs.environment }})"
+            echo '```'
+            terraform show -no-color tfplan | head -n 120
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup OPA Conftest
+        uses: open-policy-agent/setup-conftest@v1
+
+      - name: Policy-as-Code Check
+        if: inputs.action != 'destroy'
+        run: conftest test tfplan.json -p _common/policies/guardrails.rego
+
+      - name: Terraform Apply
+        if: inputs.action == 'apply' || inputs.action == 'destroy'
+        run: terraform apply -auto-approve tfplan

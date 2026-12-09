@@ -1,0 +1,134 @@
+# Reusable workflow for one-time IaC Landing Zone provisioning across AWS, GCP, and Azure.
+# Triggered by PR (plan + policy check) or manual workflow_dispatch (apply).
+name: IaC Landing Zone Setup
+
+on:
+  workflow_call:
+    inputs:
+      cloud:
+        required: true
+        type: string
+        description: "Target cloud provider: aws, gcp, or azure"
+      apply:
+        required: false
+        type: boolean
+        default: false
+        description: "Execute terraform apply after plan and OPA checks pass"
+      working_directory:
+        required: false
+        type: string
+        default: "."
+      common_repo:
+        required: false
+        type: string
+        default: "lz-common/common"
+      use_remote_state:
+        required: false
+        type: boolean
+        default: false
+        description: "Set true once the remote state storage (S3 bucket, GCS bucket, or Azure Blob container) exists"
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+jobs:
+  landing_zone:
+    name: Landing Zone (${{ inputs.cloud }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+
+    steps:
+      - name: Checkout Landing Zone Repo
+        uses: actions/checkout@v4
+
+      - name: Checkout Common Policies
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.common_repo }}
+          path: _common
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+
+      - name: Authenticate AWS via OIDC
+        if: inputs.cloud == 'aws'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Authenticate GCP via Workload Identity
+        if: inputs.cloud == 'gcp'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate Azure via OIDC
+        if: inputs.cloud == 'azure'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Format & Init (Local Bootstrap)
+        if: inputs.use_remote_state == false
+        run: |
+          terraform fmt -check -recursive
+          terraform init
+          terraform validate
+
+      - name: Format & Init (AWS S3 State Bucket)
+        if: inputs.use_remote_state == true && inputs.cloud == 'aws'
+        run: |
+          terraform fmt -check -recursive
+          terraform init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=landing-zone/aws/terraform.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION || 'us-east-1' }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+          terraform validate
+
+      - name: Format & Init (GCP GCS State Bucket)
+        if: inputs.use_remote_state == true && inputs.cloud == 'gcp'
+        run: |
+          terraform fmt -check -recursive
+          terraform init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="prefix=landing-zone/gcp"
+          terraform validate
+
+      - name: Format & Init (Azure Blob State Container)
+        if: inputs.use_remote_state == true && inputs.cloud == 'azure'
+        run: |
+          terraform fmt -check -recursive
+          terraform init \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RG }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=${{ vars.TF_STATE_CONTAINER || 'tfstate' }}" \
+            -backend-config="key=landing-zone/azure/terraform.tfstate" \
+            -backend-config="use_oidc=true"
+          terraform validate
+
+      - name: Terraform Plan
+        run: |
+          terraform plan -no-color -out=tfplan
+          terraform show -json tfplan > tfplan.json
+
+      - name: Setup OPA Conftest
+        uses: open-policy-agent/setup-conftest@v1
+
+      - name: Evaluate Policy-as-Code Guardrails
+        run: conftest test tfplan.json -p _common/policies/guardrails.rego
+
+      - name: One-Time Apply
+        if: inputs.apply == true
+        run: terraform apply -auto-approve tfplan
